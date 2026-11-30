@@ -251,8 +251,14 @@ namespace retromulator
         std::array<int8_t, 128> m_ccToSlot{};
         std::array<bool, NumSlots> m_linked{};   // syncFromPatch's dump layouts address the default slots
         std::function<void(int, int)> m_boardSend;
-        std::vector<synthLib::SMidiEvent>* m_capture = nullptr;
-        int m_sendPart = 0;
+        // per thread: macros send natives from the audio thread while the board sends from the message thread
+        static thread_local std::vector<synthLib::SMidiEvent>* m_capture;
+        static thread_local int m_sendPart;
+        static thread_local bool m_captureOnly;
+    public:
+        // Any thread: the messages sendNative would send, into out, without sending them.
+        void buildNative(int native, int value, std::vector<synthLib::SMidiEvent>& out, int part = 0);
+    private:
         std::atomic<uint8_t> m_virusPart{0x40};
     public:
         // Virus edit buffer the host slots edit: 0x40 in Single mode, part 1 (0) in Multi.

@@ -29,11 +29,18 @@ namespace openB3Lib { class Device; }
 namespace emu88Lib { class HardwareDevice; }
 namespace trackerLib { class Device; }
 namespace matrixLib { class Device; }
+#ifdef RETRO_FREEZE
+#  include "../custom/freeze/FreezeTypes.h"
+namespace retromulator::freeze { class Player; }
+#endif
 #ifdef CUSTOM
 namespace retromulator::board { class MidiInParser; class Board; }
 namespace retromulator::hosted { class Device; }
 namespace retromulator::fx { class Chain; }
-namespace retromulator::rack { class RackHost; }
+namespace retromulator::rack { class RackHost; struct RackMix; }
+#endif
+#ifdef RETRO_MACROS
+namespace retromulator::macro { class Engine; }
 #endif
 
 namespace retromulator
@@ -43,7 +50,8 @@ namespace retromulator
     class HeadlessProcessor final : public pluginLib::Processor
     {
     public:
-        HeadlessProcessor();
+        // withMacros: false for child racks and freeze clones, which use the owner's macros
+        explicit HeadlessProcessor(bool withMacros = true);
         ~HeadlessProcessor() override;
 
 
@@ -172,6 +180,26 @@ namespace retromulator
         rack::RackHost& getRackHost() const { return *m_rackHost; }
         bool isRackChild() const { return m_rackChild; }
         void setRackChild(bool child) { m_rackChild = child; }
+        // The processor at the top of the stack: this one unless it is a child rack.
+        HeadlessProcessor& getRackOwner() { return m_rackOwner ? *m_rackOwner : *this; }
+        void setRackOwner(HeadlessProcessor* owner) { m_rackOwner = owner; }
+#ifdef RETRO_MACROS
+        // The stack's macros, owned by the top processor.
+        macro::Engine& getMacros() { return *getRackOwner().m_macros; }
+        macro::Engine* findMacros() { return getRackOwner().m_macros.get(); }
+        bool isFrozenNow() const;
+        // Owner audio thread: a macro's MIDI for this rack, played at the start of its next block.
+        // Lock-free; false when full.
+        bool pushMacroMidi(const uint8_t* data, size_t size, SynthType core);
+        // Hosted sends from the owner's audio thread hold it, so a core switch can't free the plugin under them.
+        juce::CriticalSection& getCoreLock() { return m_coreLock; }
+        // A core switch or reboot tears the core down outside the lock, with this raised.
+        bool isCoreSuspended() const { return m_coreSuspended.load(std::memory_order_acquire) != 0; }
+        // Unique per processor for the plugin's lifetime: a new rack at a freed rack's address differs.
+        uint64_t getMacroSerial() const { return m_macroSerial; }
+        // Held through setStateInformation, so the macros' poll skips a tick while a host thread loads.
+        juce::CriticalSection& getStateLock() { return m_stateLock; }
+#endif
         // Core latency without this processor's fx chain: rack 0's share for alignment.
         int getCoreLatencySamples() const { return m_coreLatencySamples.load(std::memory_order_relaxed); }
         // Message thread. Re-reports latency after racks or a child's latency changed.
@@ -281,6 +309,23 @@ namespace retromulator
         bool isMidiRendering() const { return m_renderActive.load(); }
         // 0..1, for the editor's progress display.
         float getMidiRenderProgress() const { return m_renderProgress.load(); }
+#ifdef RETRO_FREEZE
+        // ── Freeze ──────────────────────────────────────────────────────────
+        // Samples rack 0, its child racks and the master fx chain into a .zbp the Akai core then plays.
+        bool  startFreeze(int quality, bool replace = false);   // freeze::Quality as int; false: busy, unregistered, None core, rack child, not prepared
+        // The .zbp a freeze at this quality writes by default (named after the preset). replace overwrites it.
+        juce::File freezeFile(int quality) const;
+        void  cancelFreeze();
+        bool  isFreezing() const { return m_freezeBusy.load(); }
+        float getFreezeProgress() const { return m_freezeProgress.load(); }
+        // Message thread, after isFreezing() went false: returns once. Empty = nothing/cancelled, else "ok:<path>" or "error:<message>"
+        juce::String takeFreezeResult();
+        // Frozen: the .zbp plays in place of core, racks and fx, which stay loaded but idle.
+        bool  canUnfreeze() const;        // this processor is frozen
+        juce::File getFrozenFile();       // the .zbp it plays, empty when not frozen
+        bool  unfreeze();                 // message thread
+#endif
+
         // Both are safe from any thread; the audio thread picks the request up.
         void playMidiFile();
         void stopMidiFile();
@@ -538,6 +583,23 @@ namespace retromulator
         std::unique_ptr<fx::Chain> m_fxChain;
         std::unique_ptr<rack::RackHost> m_rackHost;
         bool m_rackChild = false;
+        HeadlessProcessor* m_rackOwner = nullptr;
+#ifdef RETRO_MACROS
+        std::unique_ptr<macro::Engine> m_macros;
+        juce::CriticalSection m_stateLock;
+        static uint64_t nextMacroSerial() { static std::atomic<uint64_t> next{1}; return next++; }
+        const uint64_t m_macroSerial = nextMacroSerial();
+        struct MacroMidi
+        {
+            uint8_t size = 0;
+            SynthType core = SynthType::None;
+            uint8_t data[64] = {};
+        };
+        std::array<MacroMidi, 256> m_macroMidi;
+        std::atomic<uint32_t> m_macroMidiHead{0};
+        std::atomic<uint32_t> m_macroMidiTail{0};
+        void drainMacroMidi(juce::MidiBuffer& midi);
+#endif
         std::atomic<int> m_coreLatencySamples{0};
         // Expires with this processor, so a deferred rack restore can tell it is gone.
         std::shared_ptr<bool> m_rackAlive = std::make_shared<bool>(true);
@@ -639,6 +701,40 @@ namespace retromulator
         // Per-channel note activity for the editor's meter, 0..1 in fixed point so the
         // whole row is lock-free. Written by the audio thread only.
         std::array<std::atomic<uint16_t>, 16> m_midiChannelLevels{};
+
+#ifdef RETRO_FREEZE
+        std::unique_ptr<std::thread> m_freezeThread;
+        std::atomic<bool>  m_freezeBusy{false};     // start until the result is in, player load included
+        std::atomic<bool>  m_freezeLive{false};     // processBlock stays silent, the freeze thread drives the chain
+        std::atomic<bool>  m_freezeCancel{false};
+        std::atomic<float> m_freezeProgress{0.0f};
+        std::atomic<double> m_lastHostBpm{120.0};
+        std::unique_ptr<juce::AudioPlayHead> m_freezePlayHead;
+        juce::String m_freezeResult;
+        double m_freezeDelaySeconds = 0.0;
+        // The frozen player, swapped under the lock on the message thread, tried by processBlock.
+        std::unique_ptr<freeze::Player> m_frozenPlayer;
+        juce::SpinLock m_frozenLock;
+        std::atomic<bool> m_frozen{false};
+        std::atomic<bool> m_frozenNotesOff{false};
+        bool installFrozen(const juce::File& zbp, double delaySeconds);
+        void dropFrozen();
+        // Spare copies of this setup that render zones in parallel. Never seen by host, editor or racks.
+        using FreezeClones = std::vector<std::unique_ptr<HeadlessProcessor>>;
+        bool m_freezeClone = false;
+        int  freezeSpareCount(const std::vector<rack::RackMix>& mixes, int zones) const;
+        std::unique_ptr<HeadlessProcessor> createFreezeClone(const juce::MemoryBlock& state, double sampleRate, int blockSize);
+        void runFreeze(int quality, std::vector<freeze::KeySplit> splits, int keyLow, int keyHigh,
+                       int channel, int octave, freeze::Program program, juce::File dest,
+                       std::shared_ptr<FreezeClones> clones);
+        void finishFreeze(const juce::String& result);
+        void stopFreezeThread();
+        void setFreezeOffline(bool offline);
+        int  freezeLatencySamples() const;   // latency before the master fx chain
+        bool renderFreezeBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+        // Processor::processBlock without the host playhead, which is only valid inside the host's callback.
+        void processFreezeCore(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+#endif
 
         // Offline render, on its own thread with live audio suspended.
         std::unique_ptr<std::thread> m_renderThread;
@@ -760,6 +856,9 @@ namespace retromulator
         juce::CriticalSection m_coreLock;
         std::atomic<int> m_coreSuspended{0};
         void processCore(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+        // processBlock's body after the lock: racks, core and master fx chain.
+        void processChain(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi, bool coreRuns,
+                          juce::AudioPlayHead* playHead, bool nonRealtime, bool masterFx = true);
         juce::AudioWorkgroup m_audioWorkgroup;
         juce::SpinLock m_audioWorkgroupLock;
         std::atomic<bool> m_shuttingDown{false};

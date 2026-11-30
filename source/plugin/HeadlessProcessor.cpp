@@ -7,6 +7,9 @@
 #include "MinimalController.h"
 #include "SynthFactory.h"
 #include "ParameterPool.h"
+#ifdef RETRO_MACROS
+#  include "../custom/macro/MacroEngine.h"
+#endif
 #include "BinaryData.h"
 
 #include "synthLib/deviceException.h"
@@ -47,6 +50,11 @@
 #include "fx/FxChain.h"
 #include "rack/RackHost.h"
 #include "LicenseChecker.h"
+#endif
+#ifdef RETRO_FREEZE
+#include "freeze/FreezeRenderer.h"
+#include "freeze/FreezePlan.h"
+#include "freeze/ZbpWriter.h"
 #endif
 #include "synthLib/romLoader.h"
 
@@ -684,7 +692,7 @@ namespace retromulator
             m_playlistTimer->stopTimer();
     }
 
-    HeadlessProcessor::HeadlessProcessor()
+    HeadlessProcessor::HeadlessProcessor([[maybe_unused]] const bool withMacros)
         : pluginLib::Processor(
             BusesProperties()
                 .withInput ("Input",  juce::AudioChannelSet::stereo(), false)
@@ -782,6 +790,25 @@ namespace retromulator
         });
         m_fxChain = std::make_unique<fx::Chain>();
         m_rackHost = std::make_unique<rack::RackHost>(*this);
+#ifdef RETRO_MACROS
+        if(withMacros)
+        {
+            m_macros = std::make_unique<macro::Engine>(*this);
+            m_rackHost->onRackRemoved = [this](const int index) { m_macros->rackRemoved(index); };
+        }
+        m_board->modulation = [this](const int param, const int part)
+        {
+            auto* macros = findMacros();
+            return macros ? macros->getModulation(*this, param, part) : std::nanf("");
+        };
+        m_board->modulationActive = [this]
+        {
+            auto* macros = findMacros();
+            return macros && macros->isShown();
+        };
+#else
+        juce::ignoreUnused(withMacros);
+#endif
         m_midiInParser = std::make_unique<board::MidiInParser>(
             [this](const std::string& name) -> std::string
             {
@@ -839,6 +866,9 @@ namespace retromulator
 
     HeadlessProcessor::~HeadlessProcessor()
     {
+#ifdef RETRO_FREEZE
+        stopFreezeThread();
+#endif
 #ifdef CUSTOM
         m_rackAlive.reset();
         if(m_rackHost)
@@ -861,6 +891,9 @@ namespace retromulator
 #ifdef CUSTOM
         ownsSettings = !m_rackChild;
 #endif
+#ifdef RETRO_FREEZE
+        ownsSettings = ownsSettings && !m_freezeClone;
+#endif
         if(ownsSettings && m_savedEditorWidth > 0 && m_savedEditorHeight > 0)
             saveEditorSizeToSettings(m_savedEditorWidth, m_savedEditorHeight);
 
@@ -876,6 +909,9 @@ namespace retromulator
 
     void HeadlessProcessor::setSynthType(SynthType type, const std::string& romPath, const bool keepDevice)
     {
+#ifdef RETRO_FREEZE
+        dropFrozen();
+#endif
         if(type != SynthType::None && isEditorOnlySaved(type))
         {
             setSynthTypeEditorOnly(type);
@@ -1099,6 +1135,9 @@ namespace retromulator
     void HeadlessProcessor::setSynthTypeAsync(SynthType type, const std::string& romPath,
                                               std::function<void()> onComplete)
     {
+#ifdef RETRO_FREEZE
+        dropFrozen();
+#endif
         // Wait for any previous async boot to finish.
         joinBootThread();
 
@@ -1651,14 +1690,16 @@ namespace retromulator
         //   [0]=F0  [1]=0x3E(Waldorf)  [2]=machine  [3]=deviceId
         //   [4]=command(0x10=SingleDump)  [5]=bank  [6]=program
         //
-        // Bank values: 0x00=BankA, 0x01=BankB, 0x20=SingleEditBufferSingleMode
+        // Bank values: 0x00=BankA, 0x01=BankB, 0x20=SingleEditBufferSingleMode,
+        // 0x30=SingleEditBufferMultiMode (program = instrument)
         if(ev.sysex.size() >= 7 &&
-           ev.sysex[1] == 0x3e &&
+           ev.sysex[1] == 0x3e && ev.sysex[2] == 0x0e &&
            ev.sysex[4] == 0x10 &&
            (ev.sysex[5] == 0x00 || ev.sysex[5] == 0x01))
         {
-            ev.sysex[5] = 0x20; // SingleEditBufferSingleMode
-            ev.sysex[6] = 0x00; // program 0 (edit buffer slot)
+            const int part = m_boardLoadPart.load();
+            ev.sysex[5] = part >= 0 ? 0x30 : 0x20;
+            ev.sysex[6] = part >= 0 ? static_cast<uint8_t>(part) : uint8_t(0x00);
         }
 
         // JE-8086 UserPatch dump: area 0x02 stores the patch to a user slot.
@@ -3009,12 +3050,508 @@ namespace retromulator
         }
     }
 
+#ifdef RETRO_FREEZE
+    // ── Freeze ────────────────────────────────────────────────────────────────
+
+    namespace
+    {
+        // The host's playhead is only valid inside its own callback, the freeze thread gets this one.
+        struct FreezePlayHead final : juce::AudioPlayHead
+        {
+            std::atomic<double> bpm{120.0};
+
+            juce::Optional<PositionInfo> getPosition() const override
+            {
+                PositionInfo info;
+                info.setBpm(bpm.load(std::memory_order_relaxed));
+                info.setTimeSignature(TimeSignature{});
+                info.setIsPlaying(false);
+                info.setTimeInSamples(0);
+                info.setTimeInSeconds(0.0);
+                info.setPpqPosition(0.0);
+                return info;
+            }
+        };
+    }
+
+    juce::File HeadlessProcessor::freezeFile(const int quality) const
+    {
+        const auto q = static_cast<freeze::Quality>(std::clamp(quality, 0, 2));
+        juce::String name;
+        if(m_currentProgram >= 0 && m_currentProgram < static_cast<int>(m_programNames.size()))
+            name = juce::String(m_programNames[static_cast<size_t>(m_currentProgram)]).trim();
+        if(name.isEmpty())
+            name = juce::String(m_patchName).trim();
+        if(name.isEmpty())
+            name = juce::String(synthTypeName(m_synthType)) + " " + freeze::qualityName(q);
+        // several racks: a stack of its own, named after every rack's preset
+        juce::String folder = synthFolderName(m_synthType);
+        if(!m_rackChild && m_rackHost->getNumRacks() > 1)
+        {
+            folder = "Stacks";
+            for(int i = 1; i < m_rackHost->getNumRacks(); ++i)
+                if(auto* r = m_rackHost->getRack(i))
+                {
+                    auto part = juce::String(r->getPatchName()).trim();
+                    if(part.isEmpty())
+                        part = synthTypeName(r->getSynthType());
+                    name << " + " << part;
+                }
+            name = name.substring(0, 100).trim();
+        }
+        auto base = juce::File::createLegalFileName(name).trim();
+        if(base.isEmpty())
+            base = "Freeze";
+        return juce::File(juce::String(getDataFolder()) + "Freeze/" + folder).getChildFile(base + ".zbp");
+    }
+
+    bool HeadlessProcessor::startFreeze(const int quality, const bool replace)
+    {
+        if(m_freezeBusy.load() || m_frozen.load() || m_renderActive.load() || m_rackChild)
+            return false;
+        if(m_synthType == SynthType::None || m_synthType == SynthType::Trackermeister
+           || m_isBooting.load() || m_editorOnly.load() || hasDeviceError())
+            return false;
+
+        m_registered.store(license::isRegistered(), std::memory_order_relaxed);
+        if(!m_registered.load(std::memory_order_relaxed))
+            return false;
+
+        const double sampleRate = getSampleRate();
+        if(sampleRate <= 0.0 || getBlockSize() <= 0)
+            return false;
+
+        std::vector<rack::RackMix> mixes;
+        for(int i = 0; i < m_rackHost->getNumRacks(); ++i)
+            mixes.push_back(m_rackHost->getMix(i));
+        bool anySolo = false;
+        for(const auto& m : mixes)
+            anySolo = anySolo || m.solo;
+        const auto audible = [anySolo](const rack::RackMix& m) { return !m.mute && (!anySolo || m.solo); };
+
+        // one keyboard on one channel: the one most audible racks listen to
+        const int preferred = m_synthType == SynthType::Emu88 ? getEmu88Part() + 1 : 1;
+        int channel = preferred, best = -1;
+        for(int k = 0; k < 16; ++k)
+        {
+            const int ch = 1 + (preferred - 1 + k) % 16;
+            int count = 0;
+            for(const auto& m : mixes)
+                if(audible(m) && (m.midiChannel == 0 || m.midiChannel == ch))
+                    ++count;
+            if(count > best)
+            {
+                best = count;
+                channel = ch;
+            }
+        }
+
+        std::vector<freeze::KeySplit> splits;
+        int keyLow = 127, keyHigh = 0, octave = 2;
+        for(const auto& m : mixes)
+        {
+            if(m.midiChannel != 0 && m.midiChannel != channel)
+                continue;
+            freeze::KeySplit s;
+            s.keyLow = m.keyLow;
+            s.keyHigh = m.keyHigh;
+            s.velLow = m.velLow;
+            s.velHigh = m.velHigh;
+            s.mute = !audible(m);
+            splits.push_back(s);
+            if(s.mute)
+                continue;
+            keyLow = std::min(keyLow, m.keyLow);
+            keyHigh = std::max(keyHigh, m.keyHigh);
+            octave = std::min(octave, m.octave);
+        }
+        // C2-C6 is sampled, the outer zones stretch over the rest
+        keyLow = std::max(keyLow, 36);
+        keyHigh = std::min(keyHigh, 84);
+        if(keyHigh < keyLow)
+            keyLow = keyHigh = juce::jlimit(36, 84, keyLow);
+        if(best <= 0 || keyHigh < keyLow)
+            return false;
+
+        const auto q = static_cast<freeze::Quality>(std::clamp(quality, 0, 2));
+        freeze::Program program;
+        program.name = freezeFile(quality).getFileNameWithoutExtension();   // a stack names every rack
+        program.playMode = 2;
+        program.sampleRate = sampleRate;
+        program.bitDepth = freeze::settingsFor(q).bitDepth;
+        getStateInformation(program.retroState);
+
+        const auto named = freezeFile(quality);
+        if(named.getParentDirectory().createDirectory().failed())
+            return false;
+        // Keep Both picks a free name; Replace writes over the preset's own file once rendering succeeded
+        const auto dest = replace ? named : named.getParentDirectory().getNonexistentChildFile(named.getFileNameWithoutExtension(), ".zbp", false);
+
+        if(m_synthType == SynthType::Emu88)
+            stopMidiFile();
+        if(!m_freezePlayHead)
+            m_freezePlayHead = std::make_unique<FreezePlayHead>();
+        static_cast<FreezePlayHead&>(*m_freezePlayHead).bpm.store(m_lastHostBpm.load(std::memory_order_relaxed));
+
+        m_freezeCancel.store(false);
+        m_freezeProgress.store(0.0f);
+        m_freezeResult.clear();
+        m_freezeBusy.store(true);
+
+        // clones boot here, on the message thread, like any new instance
+        auto clones = std::make_shared<FreezeClones>();
+        const auto zones = freeze::planZones(q, keyLow, keyHigh, splits, 1).size();
+        const int spares = freezeSpareCount(mixes, static_cast<int>(zones));
+        for(int i = 0; i < spares; ++i)
+            if(auto clone = createFreezeClone(program.retroState, sampleRate, getBlockSize()))
+            {
+#ifdef RETRO_MACROS
+                // a copy starts from the stored values: the macros' current ones go on before it renders
+                if(m_macros)
+                    m_macros->applyTo(*clone);
+#endif
+                clones->push_back(std::move(clone));
+            }
+        DBG("Freeze: " << clones->size() << " of " << spares << " spare instances ready");
+
+        if(m_freezeThread && m_freezeThread->joinable())
+            m_freezeThread->join();
+        m_freezeThread = std::make_unique<std::thread>(
+            [this, q, splits = std::move(splits), keyLow, keyHigh, channel, octave,
+             program = std::move(program), dest, clones]() mutable
+            {
+                runFreeze(static_cast<int>(q), std::move(splits), keyLow, keyHigh, channel, octave,
+                          std::move(program), dest, std::move(clones));
+            });
+        return true;
+    }
+
+    namespace
+    {
+        // Synchronous engines that are cheap to instance; DSP emulations boot for seconds and stay single.
+        bool isLightFreezeCore(const SynthType t)
+        {
+            switch(t)
+            {
+                case SynthType::None:
+                case SynthType::DX7:
+                case SynthType::Matrix:
+                case SynthType::OPL3:
+                case SynthType::SID:
+                case SynthType::Ayumi:
+                case SynthType::OpenWurli:
+                case SynthType::OpenB3:
+                case SynthType::OPL:
+                case SynthType::Discovery:
+                case SynthType::OBXd:
+                case SynthType::NordLead1:
+                    return true;
+                case SynthType::CA72:
+                    return miniDHosted;
+                case SynthType::Modubox:
+                    return moduboxHosted;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    int HeadlessProcessor::freezeSpareCount(const std::vector<rack::RackMix>& mixes, const int zones) const
+    {
+        if(zones < 8)
+            return 0;
+        int audible = 0;
+        for(int i = 0; i < static_cast<int>(mixes.size()); ++i)
+        {
+            if(mixes[static_cast<size_t>(i)].mute)
+                continue;
+            ++audible;
+            const auto* p = m_rackHost->getRack(i);
+            if(!p || !isLightFreezeCore(p->getSynthType()) || p->isEditorOnly())
+                return 0;
+        }
+        return std::clamp(juce::SystemStats::getNumCpus() / std::max(1, audible) - 1, 0, 3);
+    }
+
+    std::unique_ptr<HeadlessProcessor> HeadlessProcessor::createFreezeClone(const juce::MemoryBlock& state,
+                                                                            const double sampleRate, const int blockSize)
+    {
+        auto clone = std::make_unique<HeadlessProcessor>(false);
+        clone->m_freezeClone = true;
+        clone->setNonRealtime(true);
+        clone->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        clone->setRateAndBufferSizeDetails(sampleRate, blockSize);
+        clone->prepareToPlay(sampleRate, blockSize);
+        clone->updateLatencySamples();
+
+        // light cores boot inside setStateInformation, so anything still pending here is not passed
+        const bool ready = !clone->m_isBooting.load() && !clone->hasDeviceError() && !clone->m_editorOnly.load()
+            && clone->m_synthType == m_synthType && clone->m_rackHost->getNumRacks() == m_rackHost->getNumRacks();
+        if(!ready)
+        {
+            clone->releaseResources();
+            return nullptr;
+        }
+
+        clone->m_lastHostBpm.store(m_lastHostBpm.load(std::memory_order_relaxed));
+        auto playHead = std::make_unique<FreezePlayHead>();
+        playHead->bpm.store(m_lastHostBpm.load(std::memory_order_relaxed));
+        clone->m_freezePlayHead = std::move(playHead);
+        clone->m_freezeLive.store(true);
+        clone->m_rackHost->setOfflineParallel(true);
+        return clone;
+    }
+
+    void HeadlessProcessor::cancelFreeze()
+    {
+        m_freezeCancel.store(true);
+    }
+
+    void HeadlessProcessor::stopFreezeThread()
+    {
+        // a prepare or release mid-freeze would change the chain under the render
+        if(!m_freezeThread || !m_freezeThread->joinable())
+            return;
+        if(m_freezeBusy.load())
+            m_freezeCancel.store(true);
+        m_freezeThread->join();
+    }
+
+    void HeadlessProcessor::runFreeze(const int quality, std::vector<freeze::KeySplit> splits, const int keyLow,
+                                      const int keyHigh, const int channel, const int octave,
+                                      freeze::Program program, const juce::File dest,
+                                      std::shared_ptr<FreezeClones> clones)
+    {
+        m_freezeLive.store(true, std::memory_order_release);
+        {
+            // waits out a live block that started before the flag
+            const juce::ScopedLock sl(m_coreLock);
+            setFreezeOffline(true);
+        }
+        m_rackHost->setOfflineParallel(true);
+
+        freeze::RenderSetup setup;
+        setup.quality = static_cast<freeze::Quality>(quality);
+        setup.sampleRate = program.sampleRate;
+        setup.blockSize = getBlockSize();
+        setup.numChannels = std::max({2, getTotalNumInputChannels(), getTotalNumOutputChannels()});
+        m_freezeDelaySeconds = freezeLatencySamples() / program.sampleRate;
+        setup.midiChannel = channel;
+        setup.keyLow = keyLow;
+        setup.keyHigh = keyHigh;
+        setup.splits = std::move(splits);
+        setup.octave = octave;
+
+        std::vector<freeze::Renderer::Worker> workers;
+        workers.push_back({[this](juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) { return renderFreezeBlock(buffer, midi); },
+                           freezeLatencySamples()});
+        for(auto& clone : *clones)
+        {
+            auto* c = clone.get();
+            workers.push_back({[c](juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) { return c->renderFreezeBlock(buffer, midi); },
+                               c->freezeLatencySamples()});
+        }
+
+        [[maybe_unused]] const auto started = juce::Time::getMillisecondCounterHiRes();
+        freeze::Renderer renderer(std::move(setup), std::move(workers), m_freezeCancel, m_freezeProgress);
+        const auto rendered = renderer.render(program);
+        DBG("Freeze: " << (juce::Time::getMillisecondCounterHiRes() - started) / 1000.0 << " s with "
+            << clones->size() << " spare instances, " << renderer.getRejectedWorkers().size() << " rejected");
+
+        m_rackHost->setOfflineParallel(false);
+        {
+            const juce::ScopedLock sl(m_coreLock);
+            setFreezeOffline(false);
+        }
+
+        juce::String result;
+        if(m_freezeCancel.load())
+            result = {};
+        else if(rendered.failed())
+            result = "error:" + rendered.getErrorMessage();
+        else
+        {
+            // written beside it first, so a failed write never destroys the file it replaces
+            const auto temp = dest.getSiblingFile(dest.getFileNameWithoutExtension() + ".writing.zbp");
+            if(const auto written = freeze::writeZbp(program, temp); written.failed())
+            {
+                temp.deleteFile();
+                result = "error:" + written.getErrorMessage();
+            }
+            else if(!temp.moveFileTo(dest))
+            {
+                temp.deleteFile();
+                result = "error:The frozen file could not be saved over " + dest.getFileName() + ".";
+            }
+            else
+                result = "ok:" + dest.getFullPathName();
+        }
+        program.zones.clear();
+
+        // queued behind anything the clones posted while booting, so they go after it
+        std::weak_ptr<bool> alive = m_rackAlive;
+        juce::MessageManager::callAsync([this, alive, result, clones]
+        {
+            for(auto& clone : *clones)
+                clone->releaseResources();
+            clones->clear();
+            if(alive.lock())
+                finishFreeze(result);
+        });
+    }
+
+    void HeadlessProcessor::finishFreeze(const juce::String& result)
+    {
+        juce::String outcome = result;
+        if(outcome.startsWith("ok:"))
+        {
+            const auto path = outcome.fromFirstOccurrenceOf("ok:", false, false);
+            if(!installFrozen(juce::File(path), m_freezeDelaySeconds))
+                outcome = "error:" + path + " was written but could not be loaded";
+        }
+        m_freezeResult = outcome;
+        m_freezeLive.store(false, std::memory_order_release);
+        m_freezeBusy.store(false);
+    }
+
+    juce::String HeadlessProcessor::takeFreezeResult()
+    {
+        if(m_freezeBusy.load())
+            return {};
+        juce::String result;
+        std::swap(result, m_freezeResult);
+        return result;
+    }
+
+    juce::File HeadlessProcessor::getFrozenFile()
+    {
+        const juce::SpinLock::ScopedLockType sl(m_frozenLock);
+        return m_frozenPlayer ? m_frozenPlayer->getFile() : juce::File();
+    }
+
+    bool HeadlessProcessor::canUnfreeze() const
+    {
+        return m_frozen.load();
+    }
+
+    bool HeadlessProcessor::unfreeze()
+    {
+        if(!m_frozen.load())
+            return false;
+        dropFrozen();
+        return true;
+    }
+
+    bool HeadlessProcessor::installFrozen(const juce::File& zbp, const double delaySeconds)
+    {
+        auto player = std::make_unique<freeze::Player>();
+        if(!player->load(zbp))
+            return false;
+        player->prepare(getSampleRate(), delaySeconds);
+
+        std::unique_ptr<freeze::Player> old;
+        {
+            const juce::SpinLock::ScopedLockType sl(m_frozenLock);
+            old = std::move(m_frozenPlayer);
+            m_frozenPlayer = std::move(player);
+            m_frozen.store(true, std::memory_order_release);
+        }
+        return true;
+    }
+
+    void HeadlessProcessor::dropFrozen()
+    {
+        std::unique_ptr<freeze::Player> old;
+        {
+            const juce::SpinLock::ScopedLockType sl(m_frozenLock);
+            old = std::move(m_frozenPlayer);
+            m_frozen.store(false, std::memory_order_release);
+        }
+        // the chain missed every note played while frozen
+        if(old)
+            m_frozenNotesOff.store(true);
+    }
+
+    void HeadlessProcessor::setFreezeOffline(const bool offline)
+    {
+        // the board's worker thread would otherwise repeat frames when pumped faster than realtime
+        for(int i = 0; i < m_rackHost->getNumRacks(); ++i)
+            if(auto* p = m_rackHost->getRack(i))
+                if(auto* dev = p->getEmu88Device())
+                    dev->setOfflineRender(offline);
+    }
+
+    int HeadlessProcessor::freezeLatencySamples() const
+    {
+        return std::max(0, getLatencySamples() - m_fxChain->getLatencySamples());
+    }
+
+    bool HeadlessProcessor::renderFreezeBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+    {
+        const juce::ScopedLock sl(m_coreLock);
+        // a core change or boot from the message thread ends the freeze
+        if(m_coreSuspended.load(std::memory_order_acquire) != 0 || m_isBooting.load())
+            return false;
+        // the master fx chain stays live after the freeze, so it is left out of the samples
+        processChain(buffer, midi, true, m_freezePlayHead.get(), true, false);
+        return true;
+    }
+
+    void HeadlessProcessor::processFreezeCore(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+    {
+        juce::ScopedNoDenormals noDenormals;
+        const int numSamples = buffer.getNumSamples();
+        const int numIns = std::min(getTotalNumInputChannels(), buffer.getNumChannels());
+        const int numOuts = std::min(getTotalNumOutputChannels(), buffer.getNumChannels());
+        for(int c = numIns; c < numOuts; ++c)
+            buffer.clear(c, 0, numSamples);
+
+        synthLib::TAudioInputs inputs{};
+        synthLib::TAudioOutputs outputs{};
+        for(int c = 0; c < numIns && c < static_cast<int>(inputs.size()); ++c)
+            inputs[static_cast<size_t>(c)] = buffer.getReadPointer(c);
+        for(int c = 0; c < numOuts && c < static_cast<int>(outputs.size()); ++c)
+            outputs[static_cast<size_t>(c)] = buffer.getWritePointer(c);
+
+        // straight to the device: the routing matrix would also echo the notes to the editor and MIDI out
+        for(const auto meta : midi)
+        {
+            if(meta.numBytes <= 0)
+                continue;
+            synthLib::SMidiEvent ev(synthLib::MidiEventSource::Host);
+            if(meta.data[0] == 0xf0 || meta.numBytes > 3)
+                ev.sysex.assign(meta.data, meta.data + meta.numBytes);
+            else
+            {
+                ev.a = meta.data[0];
+                ev.b = meta.numBytes > 1 ? meta.data[1] : 0;
+                ev.c = meta.numBytes > 2 ? meta.data[2] : 0;
+            }
+            ev.offset = static_cast<uint32_t>(std::max(0, meta.samplePosition));
+            getPlugin().addMidiEvent(ev);
+        }
+        midi.clear();
+
+        const auto bpm = static_cast<float>(m_lastHostBpm.load(std::memory_order_relaxed));
+        processBpm(bpm);
+        getPlugin().process(inputs, outputs, static_cast<size_t>(numSamples), bpm, 0.0f, false);
+        applyOutputGain(outputs, static_cast<size_t>(numSamples));
+        m_midiOut.clear();
+        getPlugin().getMidiOut(m_midiOut);
+        m_midiOut.clear();
+    }
+#endif
+
     // ── Offline WAV render ────────────────────────────────────────────────────
 
     bool HeadlessProcessor::startMidiRender(const juce::URL& destUrl, const RenderFormat format)
     {
         if(m_synthType != SynthType::Emu88 || m_midiSongEvents.empty() || destUrl.isEmpty())
             return false;
+#ifdef RETRO_FREEZE
+        if(m_freezeBusy.load())
+            return false;
+#endif
         if(m_renderActive.exchange(true))
             return false;   // one at a time
 
@@ -3036,6 +3573,10 @@ namespace retromulator
     {
         if(m_synthType != SynthType::Emu88 || !isMidiPlaylistMode() || !folder.isDirectory())
             return false;
+#ifdef RETRO_FREEZE
+        if(m_freezeBusy.load())
+            return false;
+#endif
         if(m_renderActive.exchange(true))
             return false;   // one at a time
 
@@ -3704,6 +4245,10 @@ namespace retromulator
 
     void HeadlessProcessor::processBpm(const float bpm)
     {
+#ifdef RETRO_FREEZE
+        if(bpm > 0.0f)
+            m_lastHostBpm.store(bpm, std::memory_order_relaxed);
+#endif
         if(auto* dev = getTrackerDevice())
             dev->setHostBpm(bpm);
         if(auto* dev = getMatrixDevice())
@@ -3714,6 +4259,10 @@ namespace retromulator
     {
         if(!hasTrackerModule() || destUrl.isEmpty())
             return false;
+#ifdef RETRO_FREEZE
+        if(m_freezeBusy.load())
+            return false;
+#endif
         if(m_renderActive.exchange(true))
             return false;   // one at a time
 
@@ -3735,6 +4284,10 @@ namespace retromulator
     {
         if(!isTrackerPlaylistMode() || !hasTrackerModule() || !folder.isDirectory())
             return false;
+#ifdef RETRO_FREEZE
+        if(m_freezeBusy.load())
+            return false;
+#endif
         if(m_renderActive.exchange(true))
             return false;   // one at a time
 
@@ -4293,7 +4846,9 @@ namespace retromulator
                 m_programNames.clear();
             }
         }
-        else if(bank != m_hostedBank || m_programNames.empty())
+        // files imported in the plugin's own editor change the count
+        else if(bank != m_hostedBank || m_programNames.empty()
+                || (dev->getPresetFiles() && link.getPresetCount(bank) != static_cast<int>(m_programNames.size())))
         {
             m_hostedBank = bank;
             m_programNames.clear();
@@ -4322,7 +4877,14 @@ namespace retromulator
         {
             m_patchName = n;
             m_currentProgram = program;
-            updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
+            // a new preset in the hosted plugin: macro offsets go on again
+            if(m_board)
+                m_board->notePatchLoaded();
+            auto details = juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true);
+            // Modubox's knob names follow the patch
+            if(m_synthType == SynthType::Modubox)
+                details = details.withParameterInfoChanged(true);
+            updateHostDisplay(details);
         }
     }
 #endif
@@ -4686,32 +5248,111 @@ namespace retromulator
     {
         // a core change, boot or offline render holds the core: only this rack goes silent
         const juce::ScopedTryLock coreLock(m_coreLock);
+#ifdef RETRO_FREEZE
+        // checked under the lock: the freeze thread takes it once after setting the flag
+        if(m_freezeLive.load(std::memory_order_acquire))
+        {
+            buffer.clear();
+            midi.clear();
+            return;
+        }
+#endif
+#ifdef RETRO_FREEZE
+        if(m_frozen.load(std::memory_order_acquire))
+        {
+#ifdef RETRO_MACROS
+            // only the master fx chain still plays: macro cells on it keep working
+            if(m_macros && !m_rackChild)
+                m_macros->process(midi, buffer.getNumSamples(), true);
+#endif
+            const juce::SpinLock::ScopedTryLockType fl(m_frozenLock);
+            if(fl.isLocked() && m_frozenPlayer)
+                m_frozenPlayer->process(buffer, midi);
+            else
+                buffer.clear();
+            m_fxChain->process(buffer, midi, getPlayHead());
+            midi.clear();
+            return;
+        }
+        if(m_frozenNotesOff.exchange(false))
+            for(int ch = 1; ch <= 16; ++ch)
+                midi.addEvent(juce::MidiMessage::allNotesOff(ch), 0);
+#endif
         const bool coreRuns = coreLock.isLocked() && m_coreSuspended.load(std::memory_order_acquire) == 0;
 
 #ifdef CUSTOM
-        if(coreRuns)
+        if(coreRuns && m_synthType == SynthType::Discovery && isNonRealtime() && !m_registered.load(std::memory_order_relaxed))
         {
-            // a hosted plugin's tempo sync follows the host
-            if(isHostedCore(m_synthType))
-                if(auto* dev = getHostedDevice())
-                    dev->setHostPlayHead(getPlayHead());
-
-            if(m_synthType == SynthType::Discovery && isNonRealtime() && !m_registered.load(std::memory_order_relaxed))
-            {
-                buffer.clear();
-                midi.clear();
-                return;
-            }
+            buffer.clear();
+            midi.clear();
+            return;
         }
+#endif
+
+#ifdef RETRO_MACROS
+        if(m_macros && !m_rackChild)
+            m_macros->process(midi, buffer.getNumSamples(), false);
+#endif
+        processChain(buffer, midi, coreRuns, getPlayHead(), isNonRealtime());
+    }
+
+#ifdef RETRO_MACROS
+    bool HeadlessProcessor::pushMacroMidi(const uint8_t* data, const size_t size, const SynthType core)
+    {
+        const auto head = m_macroMidiHead.load(std::memory_order_relaxed);
+        if(size == 0 || size > sizeof(MacroMidi::data) || head - m_macroMidiTail.load(std::memory_order_acquire) >= m_macroMidi.size())
+            return false;
+        auto& e = m_macroMidi[head % m_macroMidi.size()];
+        std::memcpy(e.data, data, size);
+        e.size = static_cast<uint8_t>(size);
+        e.core = core;
+        m_macroMidiHead.store(head + 1, std::memory_order_release);
+        return true;
+    }
+
+    void HeadlessProcessor::drainMacroMidi(juce::MidiBuffer& midi)
+    {
+        auto tail = m_macroMidiTail.load(std::memory_order_relaxed);
+        const auto head = m_macroMidiHead.load(std::memory_order_acquire);
+        for(; tail != head; ++tail)
+        {
+            // queued for a core this rack no longer runs: dropped
+            const auto& e = m_macroMidi[tail % m_macroMidi.size()];
+            if(e.core == m_synthType)
+                midi.addEvent(e.data, e.size, 0);
+        }
+        m_macroMidiTail.store(tail, std::memory_order_release);
+    }
+
+    bool HeadlessProcessor::isFrozenNow() const
+    {
+#ifdef RETRO_FREEZE
+        return (m_rackOwner ? m_rackOwner : this)->m_frozen.load(std::memory_order_acquire);
+#else
+        return false;
+#endif
+    }
+#endif
+
+    void HeadlessProcessor::processChain(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi, const bool coreRuns,
+                                         juce::AudioPlayHead* playHead, const bool nonRealtime, const bool masterFx)
+    {
+#ifdef CUSTOM
+        // a hosted plugin's tempo sync follows the host
+        if(coreRuns && isHostedCore(m_synthType))
+            if(auto* dev = getHostedDevice())
+                dev->setHostPlayHead(playHead);
 
         // children get the block as the host sent it, before rack 0 filters or consumes MIDI
         const bool racks = !m_rackChild && m_rackHost->isActive();
         if(racks)
         {
-            m_rackHost->setNonRealtime(isNonRealtime());
-            m_rackHost->beginBlock(buffer, midi, buffer.getNumSamples(), getPlayHead());
+            m_rackHost->setNonRealtime(nonRealtime);
+            m_rackHost->beginBlock(buffer, midi, buffer.getNumSamples(), playHead);
             m_rackHost->filterOwnerMidi(midi);
         }
+#else
+        juce::ignoreUnused(playHead, nonRealtime, masterFx);
 #endif
 
         if(coreRuns)
@@ -4725,7 +5366,8 @@ namespace retromulator
 #ifdef CUSTOM
         if(racks)
             m_rackHost->endBlock(buffer, midi);
-        m_fxChain->process(buffer, midi, getPlayHead());
+        if(masterFx)
+            m_fxChain->process(buffer, midi, playHead);
         // a child's None core would pass its input on to the owner's MIDI out
         if(m_rackChild && coreRuns && m_synthType == SynthType::None)
             midi.clear();
@@ -4814,6 +5456,10 @@ namespace retromulator
         if(m_midiInParser)
             m_midiInParser->process(midi);
 #endif
+#ifdef RETRO_MACROS
+        // after the parser: macro moves must not read as board edits
+        drainMacroMidi(midi);
+#endif
 
 #ifdef CUSTOM
         // the effect chain runs on the core's output, or on None on the audio input
@@ -4822,6 +5468,10 @@ namespace retromulator
             for(int c = getTotalNumInputChannels(); c < buffer.getNumChannels(); ++c)
                 buffer.clear(c, 0, buffer.getNumSamples());
         }
+#ifdef RETRO_FREEZE
+        else if(m_freezeLive.load(std::memory_order_relaxed))
+            processFreezeCore(buffer, midi);
+#endif
         else
             Processor::processBlock(buffer, midi);
 #else
@@ -4835,13 +5485,30 @@ namespace retromulator
 #ifdef CUSTOM
     void HeadlessProcessor::prepareToPlay(const double sampleRate, const int maximumExpectedSamplesPerBlock)
     {
+#ifdef RETRO_FREEZE
+        stopFreezeThread();
+#endif
         Processor::prepareToPlay(sampleRate, maximumExpectedSamplesPerBlock);
         m_fxChain->prepare(sampleRate, maximumExpectedSamplesPerBlock);
         m_rackHost->prepare(sampleRate, maximumExpectedSamplesPerBlock);
+#ifdef RETRO_MACROS
+        if(m_macros && !m_rackChild && juce::MessageManager::existsAndIsCurrentThread())
+            m_macros->refresh();
+#endif
+#ifdef RETRO_FREEZE
+        {
+            const juce::SpinLock::ScopedLockType sl(m_frozenLock);
+            if(m_frozenPlayer)
+                m_frozenPlayer->prepare(sampleRate, m_frozenPlayer->getDelaySeconds());
+        }
+#endif
     }
 
     void HeadlessProcessor::releaseResources()
     {
+#ifdef RETRO_FREEZE
+        stopFreezeThread();
+#endif
         m_fxChain->release();
         Processor::releaseResources();
         m_rackHost->release();
@@ -5051,6 +5718,12 @@ namespace retromulator
     static constexpr int32_t kFxChainMagic = 0x48435846;         // 'FXCH'
     static constexpr int32_t kRacksTailMagic = 0x30534B52;       // 'RKS0', unreleased builds after 2.2.1
     static constexpr int32_t kRacksMagic = 0x31534B52;           // 'RKS1'
+#ifdef RETRO_FREEZE
+    static constexpr int32_t kFrozenMagic = 0x315A5246;          // 'FRZ1'
+#endif
+#ifdef RETRO_MACROS
+    static constexpr int32_t kMacrosMagic = 0x5243414D;          // 'MACR'
+#endif
     // "E88D": the board. Written last, and read back from the tail before the device is
     // created, so the boot picks the right one without parsing the blocks in between.
     static constexpr int32_t kEmu88BoardMagic = 0x44383845;
@@ -5287,6 +5960,38 @@ namespace retromulator
                 destData.append(racks.data(), racks.size());
             }
         }
+#ifdef RETRO_FREEZE
+        // ['FRZ1':int32][zbp path:string][delay us:int32] after the racks: nothing older reads that far
+        if(!m_rackChild && m_frozen.load())
+        {
+            std::string path;
+            int32_t delayUs = 0;
+            {
+                const juce::SpinLock::ScopedLockType sl(m_frozenLock);
+                if(m_frozenPlayer)
+                {
+                    path = m_frozenPlayer->getFile().getFullPathName().toStdString();
+                    delayUs = static_cast<int32_t>(std::lround(m_frozenPlayer->getDelaySeconds() * 1.0e6));
+                }
+            }
+            if(!path.empty())
+            {
+                appendInt32(destData, kFrozenMagic);
+                appendString(destData, path);
+                appendInt32(destData, delayUs);
+            }
+        }
+#endif
+#ifdef RETRO_MACROS
+        // ['MACR':int32][xml:bytes] after the racks and freeze: nothing older reads that far
+        if(m_macros && !m_rackChild)
+        {
+            std::vector<uint8_t> macros;
+            m_macros->getState(macros);
+            appendInt32(destData, kMacrosMagic);
+            appendBytes(destData, macros);
+        }
+#endif
 #endif
 
         // ['MXLL':int32][lfo1 last division:int32][lfo2 last division:int32]
@@ -5385,6 +6090,15 @@ namespace retromulator
     {
         if(sizeInBytes < 4)
             return;
+#ifdef RETRO_MACROS
+        const juce::ScopedLock stateLock(m_stateLock);
+        // the plan built for the old session must not write into the new one
+        if(m_macros && !m_rackChild)
+            m_macros->beginStateLoad();
+#endif
+#ifdef RETRO_FREEZE
+        dropFrozen();
+#endif
 
         const auto* bytes = static_cast<const uint8_t*>(data);
         int offset = 0;
@@ -6022,9 +6736,47 @@ namespace retromulator
         }
         if(!m_rackChild)
             restoreRacks(std::move(racks));
+#ifdef RETRO_FREEZE
+        if(!m_rackChild)
+        {
+            const int frozenStart = offset;
+            int32_t frozenMagic = 0, delayUs = 0;
+            std::string frozenPath;
+            if(readInt32(bytes, sizeInBytes, offset, frozenMagic) && frozenMagic == kFrozenMagic
+               && readString(bytes, sizeInBytes, offset, frozenPath) && readInt32(bytes, sizeInBytes, offset, delayUs))
+            {
+                const juce::File zbp{juce::String(frozenPath)};
+                if(!frozenPath.empty() && zbp.existsAsFile())
+                    installFrozen(zbp, std::max(0, delayUs) / 1.0e6);
+            }
+            else
+                offset = frozenStart;
+        }
+#endif
+#ifdef RETRO_MACROS
+        // a state without the block (older sessions and rack stacks) leaves the macros as they are
+        {
+            const int macrosStart = offset;
+            int32_t macrosMagic = 0;
+            std::vector<uint8_t> macros;
+            if(readInt32(bytes, sizeInBytes, offset, macrosMagic) && macrosMagic == kMacrosMagic
+               && readBytes(bytes, sizeInBytes, offset, macros))
+            {
+                if(m_macros && !m_rackChild)
+                    m_macros->setState(macros);
+            }
+            else
+                offset = macrosStart;
+        }
+#endif
 #endif
 
         if(m_paramPool && !restoredSlots.empty())
             m_paramPool->restoreValues(restoredSlots);
+#ifdef RETRO_MACROS
+        // a bounce right after the load starts with the plan in place
+        if(m_macros && !m_rackChild && juce::MessageManager::existsAndIsCurrentThread())
+            m_macros->refresh();
+#endif
     }
 }

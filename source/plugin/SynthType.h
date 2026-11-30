@@ -23,6 +23,24 @@ namespace retromulator
     inline constexpr bool miniDHosted = false;
 #endif
 
+    // Commercial desktop builds run Modubox (ROM/Modubox.vst3) as core 21. Other builds have no core 21.
+#if defined(CUSTOM) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+ #define RETRO_MODUBOX_HOSTED 1
+    inline constexpr bool moduboxHosted = true;
+#else
+    inline constexpr bool moduboxHosted = false;
+#endif
+
+    // Freeze renders the rack to a Bliss .zbp played by the Akai core. Licensed commercial desktop builds only.
+#if defined(CUSTOM) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+ #define RETRO_FREEZE 1
+#endif
+
+    // Rack macros: 8 host parameters moving parameters on any rack. Commercial desktop builds only.
+#if defined(CUSTOM) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+ #define RETRO_MACROS 1
+#endif
+
     enum class SynthType
     {
         None = -1,
@@ -47,6 +65,7 @@ namespace retromulator
         Discovery = 18, // discoDSP Discovery player, hosted from ROM/Discovery.vst3 (commercial builds only)
         OBXd      = 19, // discoDSP OB-Xd 2, hosted from ROM/OB-Xd.vst3 (commercial builds only)
         NordLead1 = 20, // Nordic (Nord Lead 1), hosted from ROM/Nordic.vst3 (commercial builds only)
+        Modubox   = 21, // discoDSP Modubox (Nord Modular G2 / G1 patches), hosted from ROM/Modubox.vst3 (commercial desktop builds only)
 
         Count
     };
@@ -64,6 +83,9 @@ namespace retromulator
             SynthType::MicroQ,
 #ifdef RETRO_MINID_HOSTED
             SynthType::CA72,     // MiniD
+#endif
+#ifdef RETRO_MODUBOX_HOSTED
+            SynthType::Modubox,
 #endif
 #ifdef CUSTOM
             SynthType::NordLead1,
@@ -108,6 +130,7 @@ namespace retromulator
             case SynthType::OPL:       return "OPL3";
             case SynthType::Discovery: return "Discovery";
             case SynthType::OBXd:      return "OB-Xd 2";
+            case SynthType::Modubox:   return "Modubox";
             default:                   return "None";
         }
     }
@@ -116,7 +139,7 @@ namespace retromulator
     inline bool isHostedCore(SynthType t)
     {
         return t == SynthType::NordLead1 || t == SynthType::OBXd || (nordic2Hosted && t == SynthType::NordN2X)
-            || (miniDHosted && t == SynthType::CA72);
+            || (miniDHosted && t == SynthType::CA72) || (moduboxHosted && t == SynthType::Modubox);
     }
 
 

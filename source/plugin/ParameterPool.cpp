@@ -948,6 +948,9 @@ namespace retromulator
     {
         if(b.board >= 0)
         {
+            // macros only build messages: the board must not see them
+            if(m_captureOnly)
+                return;
             if(m_boardSend && !isMirroring())
                 m_boardSend(b.board, midiValue);
             return;
@@ -1455,11 +1458,22 @@ namespace retromulator
             readNative(m_core, m, out);
     }
 
+    thread_local std::vector<synthLib::SMidiEvent>* ParameterPool::m_capture = nullptr;
+    thread_local int ParameterPool::m_sendPart = 0;
+    thread_local bool ParameterPool::m_captureOnly = false;
+
     void ParameterPool::emit(const synthLib::SMidiEvent& ev)
     {
-        m_processor.addMidiEvent(ev);
+        if(!m_captureOnly)
+            m_processor.addMidiEvent(ev);
         if(m_capture)
             m_capture->push_back(ev);
+    }
+
+    void ParameterPool::buildNative(const int native, const int value, std::vector<synthLib::SMidiEvent>& out, const int part)
+    {
+        const juce::ScopedValueSetter<bool> only(m_captureOnly, true);
+        sendNative(native, value, &out, part);
     }
 
     void ParameterPool::sendNative(const int native, const int value, std::vector<synthLib::SMidiEvent>* captured, const int part)
