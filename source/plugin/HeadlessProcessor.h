@@ -2,6 +2,7 @@
 
 #include "SynthType.h"
 #include "PlaylistOrder.h"
+#include "StandaloneTransport.h"
 #include "jucePluginLib/processor.h"
 #include "synthLib/midiTypes.h"
 #include "dx7Lib/clean/Global.h"
@@ -513,6 +514,10 @@ namespace retromulator
         // Off: a single song loops and a playlist wraps around. On: both stop at the end.
         // The last choice is the default for new instances, the plugin state keeps its own.
         bool getTrackerStopAtEnd() const { return m_trackerStopAtEnd; }
+
+        // The standalone app's tempo, play and stop (or MIDI clock); null in a host and in child racks.
+        StandaloneTransport* getStandaloneTransport() const { return m_transport.get(); }
+        void setStandaloneBpm(double bpm);	// message thread, saved in settings.xml
         void setTrackerStopAtEnd(bool enabled);
         // Previous, next and the end of a song follow a shuffled order. Saved like Stop at End.
         bool getTrackerShuffle() const { return m_trackerShuffle; }
@@ -770,6 +775,7 @@ namespace retromulator
         dx7clean::Global     m_dx7Fn;
         void applyDx7Controllers(synthLib::Device* dev);
         bool                 m_trackerStopAtEnd = false;
+        std::unique_ptr<StandaloneTransport> m_transport;
         bool                 m_trackerShuffle = false;
         bool                 m_trackerWaitPatternEnd = true;
         std::atomic<bool>    m_corePanelHidden { false };

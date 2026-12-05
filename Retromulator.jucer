@@ -106,6 +106,7 @@
             <FILE id="cli003" name="StandaloneMain.cpp" compile="1" resource="0" file="source/plugin/StandaloneMain.cpp"/>
             <FILE id="cli004" name="StandaloneApp.cpp" compile="1" resource="0" file="source/plugin/StandaloneApp.cpp"/>
             <FILE id="plo001" name="PlaylistOrder.h" compile="0" resource="0" file="source/plugin/PlaylistOrder.h"/>
+      <FILE id="stt001" name="StandaloneTransport.h" compile="0" resource="0" file="source/plugin/StandaloneTransport.h"/>
       </GROUP>
     <GROUP id="jucePluginLib" name="jucePluginLib">
       <FILE id="jp001" name="bypassBuffer.cpp" compile="1" resource="0" file="source/jucePluginLib/bypassBuffer.cpp"/>

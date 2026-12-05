@@ -209,6 +209,28 @@ namespace retromulator
         return fallback;
     }
 
+    static double readSettingsDouble(const char* attribute, const double fallback)
+    {
+        const auto file = getSettingsFile();
+        if(file.existsAsFile())
+            if(const auto xml = juce::XmlDocument::parse(file))
+                return xml->getDoubleAttribute(attribute, fallback);
+        return fallback;
+    }
+
+    static void writeSettingsDouble(const char* attribute, const double value)
+    {
+        const auto file = getSettingsFile();
+        std::unique_ptr<juce::XmlElement> xml;
+        if(file.existsAsFile())
+            xml = juce::XmlDocument::parse(file);
+        if(!xml)
+            xml = std::make_unique<juce::XmlElement>("RetromulatorSettings");
+
+        xml->setAttribute(attribute, value);
+        xml->writeTo(file);
+    }
+
     static void writeSettingsBool(const char* attribute, const bool value)
     {
         const auto file = getSettingsFile();
@@ -861,6 +883,13 @@ namespace retromulator
         m_trackerWaitPatternEnd = readSettingsBool("trackerWaitPatternEnd", true);
         m_midiStopAtEnd    = readSettingsBool("midiStopAtEnd", false);
         m_midiShuffle      = readSettingsBool("midiShuffle", false);
+        // JUCE's standalone player keeps a playhead the processor already has
+        if(wrapperType == wrapperType_Standalone)
+        {
+            m_transport = std::make_unique<StandaloneTransport>();
+            m_transport->setBpm(readSettingsDouble("standaloneBpm", 120.0));
+            setPlayHead(m_transport.get());
+        }
         m_coreAsync = std::make_unique<CoreAsync>(*this);
     }
 
@@ -3068,7 +3097,7 @@ namespace retromulator
                 info.setIsPlaying(false);
                 info.setTimeInSamples(0);
                 info.setTimeInSeconds(0.0);
-                info.setPpqPosition(0.0);
+                // no beat position: a stopped transport would stop clocks synced to the host (Modubox)
                 return info;
             }
         };
@@ -5244,8 +5273,18 @@ namespace retromulator
         }
     }
 
+    void HeadlessProcessor::setStandaloneBpm(const double bpm)
+    {
+        if(!m_transport)
+            return;
+        m_transport->setBpm(bpm);
+        writeSettingsDouble("standaloneBpm", m_transport->getBpm());
+    }
+
     void HeadlessProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
     {
+        if(m_transport)
+            m_transport->process(midi, buffer.getNumSamples(), getSampleRate());
         // a core change, boot or offline render holds the core: only this rack goes silent
         const juce::ScopedTryLock coreLock(m_coreLock);
 #ifdef RETRO_FREEZE
